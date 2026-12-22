@@ -11,6 +11,7 @@
     [ verbose = false, ]
     [ debug = &lt;none&gt;, ]
     [ downloader = &lt;default&gt;, ]
+    [ easy_hook = &lt;none&gt;, ]
 ) -&gt; output
 
     url        :: AbstractString
@@ -21,7 +22,8 @@
     progress   :: (total::Integer, now::Integer) --&gt; Any
     verbose    :: Bool
     debug      :: (type, message) --&gt; Any
-    downloader :: Downloader</code></pre><p>Download a file from the given url, saving it to <code>output</code> or if not specified, a
+    downloader :: Downloader
+    easy_hook  :: (easy::Curl.Easy) --&gt; Any</code></pre><p>Download a file from the given url, saving it to <code>output</code> or if not specified, a
 temporary path. The <code>output</code> can also be an <code>IO</code> handle, in which case the body
 of the response is streamed to that handle and the handle is returned. If
 <code>output</code> is a command, the command is run and output is sent to it on stdin.</p><p>If the <code>downloader</code> keyword argument is provided, it must be a <code>Downloader</code>
@@ -41,7 +43,9 @@ ongoing download. The callback must take two integer arguments: <code>total</cod
 which have been downloaded so far. Note that <code>total</code> starts out as zero and
 remains zero until the server gives an indication of the total size of the
 download (e.g. with a <code>Content-Length</code> header), which may never happen. So a
-well-behaved progress callback should handle a total size of zero gracefully.</p><p>If the <code>verbose</code> option is set to true, <code>libcurl</code>, which is used to implement
+well-behaved progress callback should handle a total size of zero gracefully.
+A callback that can&#39;t keep up with the updates is called with the latest values,
+skipping the ones in between.</p><p>If the <code>verbose</code> option is set to true, <code>libcurl</code>, which is used to implement
 the download functionality will print debugging information to <code>stderr</code>. If the
 <code>debug</code> option is set to a function accepting two <code>String</code> arguments, then the
 verbose option is ignored and instead the data that would have been printed to
@@ -53,7 +57,13 @@ For example, to disable the 20 second timeout when no data is received, you may
 use the following:</p><pre><code class="language-jl hljs">downloader = Downloads.Downloader()
 downloader.easy_hook = (easy, info) -&gt; Downloads.Curl.setopt(easy, Downloads.Curl.CURLOPT_LOW_SPEED_TIME, 0)
 
-Downloads.download(&quot;https://httpbingo.julialang.org/delay/30&quot;; downloader)</code></pre></div></section></details></article><article><details class="docstring" open="true"><summary id="Downloads.request"><a class="docstring-binding" href="#Downloads.request"><code>Downloads.request</code></a> — <span class="docstring-category">Function</span></summary><section><div><pre><code class="language-julia hljs">request(url;
+Downloads.download(&quot;https://httpbingo.julialang.org/delay/30&quot;; downloader)</code></pre><p>To set options for a single request without giving up the connections shared by
+a <code>Downloader</code>, pass an <code>easy_hook</code> keyword argument: a function taking the
+request&#39;s <code>Curl.Easy</code> handle. It is called after the downloader&#39;s <code>easy_hook</code>:</p><pre><code class="language-jl hljs">Downloads.download(url; easy_hook = easy -&gt; Downloads.Curl.setopt(easy, Downloads.Curl.CURLOPT_FOLLOWLOCATION, false))</code></pre><p>Both hooks run in the task making the request, before the transfer starts. They
+may set options with <code>Curl.setopt</code>, but must not set the callbacks or callback
+data, <code>CURLOPT_PRIVATE</code> or <code>CURLOPT_ERRORBUFFER</code>, which Downloads relies on, nor
+perform or free the handle. If a hook throws, the request is not made and the
+error is rethrown.</p></div></section></details></article><article><details class="docstring" open="true"><summary id="Downloads.request"><a class="docstring-binding" href="#Downloads.request"><code>Downloads.request</code></a> — <span class="docstring-category">Function</span></summary><section><div><pre><code class="language-julia hljs">request(url;
     [ input = &lt;none&gt;, ]
     [ output = &lt;none&gt;, ]
     [ method = input ? &quot;PUT&quot; : output ? &quot;GET&quot; : &quot;HEAD&quot;, ]
@@ -65,6 +75,7 @@ Downloads.download(&quot;https://httpbingo.julialang.org/delay/30&quot;; downloa
     [ throw = true, ]
     [ downloader = &lt;default&gt;, ]
     [ interrupt = &lt;none&gt;, ]
+    [ easy_hook = &lt;none&gt;, ]
 ) -&gt; Union{Response, RequestError}
 
     url        :: AbstractString
@@ -78,7 +89,8 @@ Downloads.download(&quot;https://httpbingo.julialang.org/delay/30&quot;; downloa
     debug      :: (type, message) --&gt; Any
     throw      :: Bool
     downloader :: Downloader
-    interrupt  :: Base.Event</code></pre><p>Make a request to the given url, returning a <code>Response</code> object capturing the
+    interrupt  :: Base.Event
+    easy_hook  :: (easy::Curl.Easy) --&gt; Any</code></pre><p>Make a request to the given url, returning a <code>Response</code> object capturing the
 status, headers and other information about the response. The body of the
 response is written to <code>output</code> if specified and discarded otherwise. For HTTP/S
 requests, if an <code>input</code> stream is given, a <code>PUT</code> request is made; otherwise if
@@ -89,9 +101,18 @@ options differ from the <code>download</code> function:</p><ul><li><code>input</
 be downloaded (indicated by non-2xx status code), <code>request</code> returns a <code>Response</code>
 object no matter what the status code of the response is. If there is an error
 with getting a response at all, then a <code>RequestError</code> is thrown or returned.</p><p>If the <code>interrupt</code> keyword argument is provided, it must be a <code>Base.Event</code> object.
-If the event is triggered while the request is in progress, the request will be
-cancelled and an error will be thrown. This can be used to interrupt a long
-running request, for example if the user wants to cancel a download.</p></div></section></details></article><article><details class="docstring" open="true"><summary id="Downloads.Response"><a class="docstring-binding" href="#Downloads.Response"><code>Downloads.Response</code></a> — <span class="docstring-category">Type</span></summary><section><div><pre><code class="language-julia hljs">struct Response
+If the transfer is still active when <code>request</code> handles the event, it cancels the
+transfer, closes the input, and throws a <code>RequestError</code> (or returns it, if <code>throw</code>
+is false). Once the transfer has ended, the event has no effect, even while output
+is still being written. The input is otherwise left open, also when the server
+replies before the upload has finished. <code>request</code> never triggers or resets the
+event, so concurrent requests can share it, and later requests can reuse it until
+it is triggered. An autoreset <code>Base.Event(true)</code> wakes only one waiting request,
+whose transfer may already have ended.</p><p>On Julia 1.15 and later, cancelling the scope in which <code>request</code> runs (which is
+what a <code>^C</code> in the REPL does) cancels an active transfer, and after cleaning up
+<code>request</code> throws a <code>CancellationRequest</code>, even if <code>throw</code> is false. Requests
+outside that scope can keep using the same downloader.</p><p>The <code>easy_hook</code> keyword argument sets libcurl options for this request only; see
+the extended help of <code>download</code>.</p></div></section></details></article><article><details class="docstring" open="true"><summary id="Downloads.Response"><a class="docstring-binding" href="#Downloads.Response"><code>Downloads.Response</code></a> — <span class="docstring-category">Type</span></summary><section><div><pre><code class="language-julia hljs">struct Response
     proto   :: String
     url     :: String
     status  :: Int
@@ -122,4 +143,10 @@ These connections and resources are cleaned up after a configurable grace period
 garbage collected, whichever comes first. If the grace period is set to zero,
 all resources will be cleaned up immediately as soon as there are no more
 ongoing downloads in progress. If the grace period is set to <code>Inf</code> then
-resources are not cleaned up until <code>Downloader</code> is garbage collected.</p></div></section></details></article></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../Distributed/">« Distributed Computing</a><a class="docs-footer-nextpage" href="../Libdl/">Libdl (Dynamic Linker) »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Tuesday 22 December 2026 13:41">Tuesday 22 December 2026</span>. Using Julia version 1.15.0-DEV.1369.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
+resources are not cleaned up until <code>Downloader</code> is garbage collected.</p><p><code>download</code> and <code>request</code> can be called from any number of tasks on any threads,
+and these tasks can share a <code>Downloader</code>, including the default one. A
+<code>Downloader</code> can have many transfers in flight, but only one thread at a time
+drives them, including their TLS processing. If that limits throughput, share
+a few <code>Downloader</code> objects among the tasks; each has its own connection pool.
+Avoid a new <code>Downloader</code> per request: connections can&#39;t be reused across
+requests, and each one keeps its idle connections open for its grace period.</p></div></section></details></article></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../Distributed/">« Distributed Computing</a><a class="docs-footer-nextpage" href="../Libdl/">Libdl (Dynamic Linker) »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Tuesday 22 December 2026 14:56">Tuesday 22 December 2026</span>. Using Julia version 1.15.0-DEV.1370.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
